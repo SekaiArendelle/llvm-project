@@ -844,6 +844,7 @@ ExprEngine::mayInlineCallKind(const CallEvent &Call, const ExplodedNode *Pred,
     break;
   case CE_CXXMember:
   case CE_CXXMemberOperator:
+  case CE_CXXExplicitObject:
     if (!Opts.mayInlineCXXMemberFunction(CIMK_MemberFunctions))
       return CIP_DisallowedAlways;
     break;

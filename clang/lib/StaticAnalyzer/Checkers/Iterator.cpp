@@ -54,12 +54,14 @@ bool isIterator(const CXXRecordDecl *CRD) {
       continue;
     const auto OPK = Method->getOverloadedOperator();
     if (OPK == OO_PlusPlus) {
-      HasPreIncrOp = HasPreIncrOp || (Method->getNumParams() == 0);
-      HasPostIncrOp = HasPostIncrOp || (Method->getNumParams() == 1);
+      HasPreIncrOp =
+          HasPreIncrOp || (Method->getNumNonObjectParams() == 0);
+      HasPostIncrOp =
+          HasPostIncrOp || (Method->getNumNonObjectParams() == 1);
       continue;
     }
     if (OPK == OO_Star) {
-      HasDerefOp = (Method->getNumParams() == 0);
+      HasDerefOp = (Method->getNumNonObjectParams() == 0);
       continue;
     }
   }
@@ -77,9 +79,10 @@ bool isInsertCall(const FunctionDecl *Func) {
   const auto *IdInfo = Func->getIdentifier();
   if (!IdInfo)
     return false;
-  if (Func->getNumParams() < 2 || Func->getNumParams() > 3)
+  if (Func->getNumNonObjectParams() < 2 ||
+      Func->getNumNonObjectParams() > 3)
     return false;
-  if (!isIteratorType(Func->getParamDecl(0)->getType()))
+  if (!isIteratorType(Func->getNonObjectParameter(0)->getType()))
     return false;
   return IdInfo->getName() == "insert";
 }
@@ -88,9 +91,9 @@ bool isEmplaceCall(const FunctionDecl *Func) {
   const auto *IdInfo = Func->getIdentifier();
   if (!IdInfo)
     return false;
-  if (Func->getNumParams() < 2)
+  if (Func->getNumNonObjectParams() < 2)
     return false;
-  if (!isIteratorType(Func->getParamDecl(0)->getType()))
+  if (!isIteratorType(Func->getNonObjectParameter(0)->getType()))
     return false;
   return IdInfo->getName() == "emplace";
 }
@@ -99,12 +102,13 @@ bool isEraseCall(const FunctionDecl *Func) {
   const auto *IdInfo = Func->getIdentifier();
   if (!IdInfo)
     return false;
-  if (Func->getNumParams() < 1 || Func->getNumParams() > 2)
+  if (Func->getNumNonObjectParams() < 1 ||
+      Func->getNumNonObjectParams() > 2)
     return false;
-  if (!isIteratorType(Func->getParamDecl(0)->getType()))
+  if (!isIteratorType(Func->getNonObjectParameter(0)->getType()))
     return false;
-  if (Func->getNumParams() == 2 &&
-      !isIteratorType(Func->getParamDecl(1)->getType()))
+  if (Func->getNumNonObjectParams() == 2 &&
+      !isIteratorType(Func->getNonObjectParameter(1)->getType()))
     return false;
   return IdInfo->getName() == "erase";
 }
@@ -113,12 +117,13 @@ bool isEraseAfterCall(const FunctionDecl *Func) {
   const auto *IdInfo = Func->getIdentifier();
   if (!IdInfo)
     return false;
-  if (Func->getNumParams() < 1 || Func->getNumParams() > 2)
+  if (Func->getNumNonObjectParams() < 1 ||
+      Func->getNumNonObjectParams() > 2)
     return false;
-  if (!isIteratorType(Func->getParamDecl(0)->getType()))
+  if (!isIteratorType(Func->getNonObjectParameter(0)->getType()))
     return false;
-  if (Func->getNumParams() == 2 &&
-      !isIteratorType(Func->getParamDecl(1)->getType()))
+  if (Func->getNumNonObjectParams() == 2 &&
+      !isIteratorType(Func->getNonObjectParameter(1)->getType()))
     return false;
   return IdInfo->getName() == "erase_after";
 }

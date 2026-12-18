@@ -285,8 +285,9 @@ ProgramStateRef CallEvent::invalidateRegions(unsigned BlockCount,
     // TODO: This is unnecessary when there's no destructor, but that's
     // currently hard to figure out.
     if (getKind() != CE_CXXAllocator)
-      if (isArgumentConstructedDirectly(Idx))
-        if (auto AdjIdx = getAdjustedParameterIndex(Idx))
+      if (unsigned ASTArgIdx = getASTArgumentIndex(Idx);
+          isArgumentConstructedDirectly(ASTArgIdx))
+        if (auto AdjIdx = getAdjustedParameterIndex(ASTArgIdx))
           if (const TypedValueRegion *TVR =
                   getParameterLocation(*AdjIdx, BlockCount))
             ValuesToInvalidate.push_back(loc::MemRegionVal(TVR));
@@ -450,7 +451,9 @@ static SVal processArgument(SVal Value, const Expr *ArgumentExpr,
 /// Or returns 'Unknown' if it would need a cast but the callsite and the
 /// runtime definition don't match in terms of argument and parameter count.
 static SVal castArgToParamTypeIfNeeded(const CallEvent &Call, unsigned ArgIdx,
-                                       SVal ArgVal, SValBuilder &SVB) {
+                                       unsigned ParamIdx,
+                                       unsigned NumObjectParams, SVal ArgVal,
+                                       SValBuilder &SVB) {
   const auto *CallExprDecl = dyn_cast_or_null<FunctionDecl>(Call.getDecl());
   if (!CallExprDecl)
     return ArgVal;
@@ -467,11 +470,11 @@ static SVal castArgToParamTypeIfNeeded(const CallEvent &Call, unsigned ArgIdx,
 
   // Only do this cast if the number arguments at the callsite matches with
   // the parameters at the runtime definition.
-  if (Call.getNumArgs() != Definition->getNumParams())
+  if (Call.getNumArgs() + NumObjectParams != Definition->getNumParams())
     return UnknownVal();
 
   const Expr *ArgExpr = Call.getArgExpr(ArgIdx);
-  const ParmVarDecl *Param = Definition->getParamDecl(ArgIdx);
+  const ParmVarDecl *Param = Definition->getParamDecl(ParamIdx);
   return SVB.evalCast(ArgVal, Param->getType(), ArgExpr->getType());
 }
 
@@ -479,7 +482,8 @@ static void addParameterValuesToBindings(const StackFrame *CalleeSF,
                                          CallEvent::BindingsTy &Bindings,
                                          SValBuilder &SVB,
                                          const CallEvent &Call,
-                                         ArrayRef<ParmVarDecl *> parameters) {
+                                         ArrayRef<ParmVarDecl *> parameters,
+                                         unsigned ParamIndexOffset = 0) {
   MemRegionManager &MRMgr = SVB.getRegionManager();
 
   // If the function has fewer parameters than the call has arguments, we simply
@@ -491,8 +495,9 @@ static void addParameterValuesToBindings(const StackFrame *CalleeSF,
     assert(*I && "Formal parameter has no decl?");
 
     // TODO: Support allocator calls.
+    const unsigned ASTArgIdx = Call.getASTArgumentIndex(Idx);
     if (Call.getKind() != CE_CXXAllocator)
-      if (Call.isArgumentConstructedDirectly(Call.getASTArgumentIndex(Idx)))
+      if (Call.isArgumentConstructedDirectly(ASTArgIdx))
         continue;
 
     // TODO: Allocators should receive the correct size and possibly alignment,
@@ -506,10 +511,12 @@ static void addParameterValuesToBindings(const StackFrame *CalleeSF,
 
     // Cast the argument value to match the type of the parameter in some
     // edge-cases.
-    ArgVal = castArgToParamTypeIfNeeded(Call, Idx, ArgVal, SVB);
+    const unsigned ParamIdx = Idx + ParamIndexOffset;
+    ArgVal = castArgToParamTypeIfNeeded(Call, Idx, ParamIdx, ParamIndexOffset,
+                                       ArgVal, SVB);
 
     Loc ParamLoc = SVB.makeLoc(
-        MRMgr.getParamVarRegion(Call.getOriginExpr(), Idx, CalleeSF));
+        MRMgr.getParamVarRegion(Call.getOriginExpr(), ParamIdx, CalleeSF));
     Bindings.push_back(
         std::make_pair(ParamLoc, processArgument(ArgVal, ArgExpr, *I, SVB)));
   }
@@ -898,6 +905,64 @@ RuntimeDefinition CXXMemberCall::getRuntimeDefinition() const {
 
 const Expr *CXXMemberOperatorCall::getCXXThisExpr() const {
   return getOriginExpr()->getArg(0);
+}
+
+ArrayRef<ParmVarDecl *> CXXExplicitObjectCall::parameters() const {
+  ArrayRef<ParmVarDecl *> Params = AnyFunctionCall::parameters();
+  assert(!Params.empty() && "explicit-object method without parameters");
+  return Params.drop_front();
+}
+
+void CXXExplicitObjectCall::getExtraInvalidatedValues(
+    ValueList &Values, RegionAndSymbolInvalidationTraits *ETraits) const {
+  SVal ObjectVal = getCXXThisVal();
+  Values.push_back(ObjectVal);
+
+  const auto *MD = cast<CXXMethodDecl>(getDecl());
+  QualType ObjectType = MD->getParamDecl(0)->getType().getNonReferenceType();
+  if (!ObjectType.isConstQualified())
+    return;
+
+  const CXXRecordDecl *ObjectRecord = ObjectType->getAsCXXRecordDecl();
+  if (!ObjectRecord || !ObjectRecord->hasDefinition() ||
+      ObjectRecord->hasMutableFields())
+    return;
+
+  if (const MemRegion *ObjectRegion = ObjectVal.getAsRegion())
+    ETraits->setTrait(ObjectRegion->getBaseRegion(),
+                      RegionAndSymbolInvalidationTraits::TK_PreserveContents);
+}
+
+void CXXExplicitObjectCall::getInitialStackFrameContents(
+    const StackFrame *CalleeSF, BindingsTy &Bindings) const {
+  const auto *MD = cast<CXXMethodDecl>(CalleeSF->getDecl());
+  assert(MD->isExplicitObjectMemberFunction());
+
+  SValBuilder &SVB = getState()->getStateManager().getSValBuilder();
+  MemRegionManager &MRMgr = SVB.getRegionManager();
+
+  // The object is a real argument and must be bound to the first ParmVarDecl.
+  // In particular, a by-value object parameter must retain its independently
+  // constructed parameter region instead of being replaced with a synthetic
+  // this-region.
+  if (!isArgumentConstructedDirectly(/*Index=*/0)) {
+    const Expr *ObjectArg = getCXXThisExpr();
+    SVal ObjectVal = getSVal(ObjectArg);
+    if (!ObjectVal.isUnknown()) {
+      const ParmVarDecl *ObjectParam = MD->getParamDecl(0);
+      Loc ParamLoc = SVB.makeLoc(
+          MRMgr.getParamVarRegion(getOriginExpr(), /*Index=*/0, CalleeSF));
+      Bindings.push_back(std::make_pair(
+          ParamLoc, processArgument(ObjectVal, ObjectArg, ObjectParam, SVB)));
+    }
+  }
+
+  // Bind the checker-facing non-object arguments to the remaining physical
+  // parameters. Do not call CXXInstanceCall's implementation: it would create
+  // a synthetic implicit-this binding that this function does not have.
+  addParameterValuesToBindings(CalleeSF, Bindings, SVB, *this,
+                               MD->parameters().drop_front(),
+                               /*ParamIndexOffset=*/1);
 }
 
 const BlockDataRegion *BlockCall::getBlockRegion() const {
@@ -1427,6 +1492,10 @@ CallEventRef<>
 CallEventManager::getSimpleCall(const CallExpr *CE, ProgramStateRef State,
                                 const StackFrame *SF,
                                 CFGBlock::ConstCFGElementRef ElemRef) {
+  if (const auto *MD = dyn_cast_or_null<CXXMethodDecl>(CE->getDirectCallee());
+      MD && MD->isExplicitObjectMemberFunction())
+    return create<CXXExplicitObjectCall>(CE, State, SF, ElemRef);
+
   if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(CE))
     return create<CXXMemberCall>(MCE, State, SF, ElemRef);
 

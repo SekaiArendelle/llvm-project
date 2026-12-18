@@ -61,6 +61,7 @@ enum CallEventKind {
   CE_CXXStaticOperator,
   CE_CXXMember,
   CE_CXXMemberOperator,
+  CE_CXXExplicitObject,
   CE_CXXDestructor,
   CE_BEG_CXX_INSTANCE_CALLS = CE_CXXMember,
   CE_END_CXX_INSTANCE_CALLS = CE_CXXDestructor,
@@ -703,10 +704,12 @@ protected:
   std::pair<const CXXRecordDecl *, bool> getDeclForDynamicType() const;
 
 public:
-  /// Returns the expression representing the implicit 'this' object.
+  /// Returns the expression representing the object on which the method is
+  /// invoked. For an explicit-object member function this is the real first
+  /// argument rather than an implicit 'this' object.
   virtual const Expr *getCXXThisExpr() const { return nullptr; }
 
-  /// Returns the value of the implicit 'this' object.
+  /// Returns the value of the object on which the method is invoked.
   virtual SVal getCXXThisVal() const;
 
   const FunctionDecl *getDecl() const override;
@@ -891,6 +894,77 @@ public:
 
   OverloadedOperatorKind getOverloadedOperator() const {
     return getOriginExpr()->getOperator();
+  }
+};
+
+/// Represents a call to a non-static C++ member function with an explicit
+/// object parameter.
+///
+/// The explicit object argument is a real function argument in the AST and a
+/// real parameter in the callee's stack frame.  It is nevertheless exposed as
+/// the receiver through the CXXInstanceCall interface, while getNumArgs() and
+/// getArgExpr() present the same non-object-argument view as other instance
+/// calls.
+class CXXExplicitObjectCall : public CXXInstanceCall {
+  friend class CallEventManager;
+
+protected:
+  CXXExplicitObjectCall(const CallExpr *CE, ProgramStateRef St,
+                        const StackFrame *SF,
+                        CFGBlock::ConstCFGElementRef ElemRef)
+      : CXXInstanceCall(CE, St, SF, ElemRef) {}
+  CXXExplicitObjectCall(const CXXExplicitObjectCall &Other) = default;
+
+  void cloneTo(void *Dest) const override {
+    new (Dest) CXXExplicitObjectCall(*this);
+  }
+
+  void getExtraInvalidatedValues(
+      ValueList &Values,
+      RegionAndSymbolInvalidationTraits *ETraits) const override;
+
+public:
+  const CallExpr *getOriginExpr() const override {
+    return cast<CallExpr>(CXXInstanceCall::getOriginExpr());
+  }
+
+  unsigned getNumArgs() const override {
+    assert(getOriginExpr()->getNumArgs() > 0 &&
+           "explicit-object call without an object argument");
+    return getOriginExpr()->getNumArgs() - 1;
+  }
+
+  const Expr *getArgExpr(unsigned Index) const override {
+    return getOriginExpr()->getArg(Index + 1);
+  }
+
+  const Expr *getCXXThisExpr() const override {
+    return getOriginExpr()->getArg(0);
+  }
+
+  ArrayRef<ParmVarDecl *> parameters() const override;
+
+  void getInitialStackFrameContents(const StackFrame *CalleeSF,
+                                    BindingsTy &Bindings) const override;
+
+  std::optional<unsigned>
+  getAdjustedParameterIndex(unsigned ASTArgumentIndex) const override {
+    // Unlike the synthetic object argument of an implicit-object operator
+    // call, this argument corresponds to a real ParmVarDecl.
+    return ASTArgumentIndex;
+  }
+
+  unsigned getASTArgumentIndex(unsigned CallArgumentIndex) const override {
+    return CallArgumentIndex + 1;
+  }
+
+  Kind getKind() const override { return CE_CXXExplicitObject; }
+  StringRef getKindAsString() const override {
+    return "CXXExplicitObjectCall";
+  }
+
+  static bool classof(const CallEvent *CA) {
+    return CA->getKind() == CE_CXXExplicitObject;
   }
 };
 
